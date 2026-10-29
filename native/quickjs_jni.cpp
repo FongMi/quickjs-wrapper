@@ -2,6 +2,7 @@
 #include <quickjs.h>
 #include "buffer_lease.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -62,6 +63,8 @@ struct Runtime {
     JSValue error_stack_getter = JS_UNDEFINED;
     JSValue host_receiver = JS_UNDEFINED;
     std::unordered_map<jlong, Callback> callbacks;
+    std::unordered_map<jlong, size_t> callback_origins;
+    std::unordered_map<jlong, size_t> job_origins;
     std::unordered_map<jlong, Reference> references;
     std::unordered_map<void *, jlong> identities;
     std::unordered_map<void *, JSValue> rejections;
@@ -83,6 +86,10 @@ struct Runtime {
     jclass json_class, binary_class, text_class, byte_array_class, direct_buffer_class, callback_class, reference_class, transfer_class;
     jfieldID direct_buffer_data;
     jmethodID dispatch_method, dispatch_async_method, complete_method, rejection_method, normalize_method, load_method, load_bytecode_method;
+    jmethodID uncatchable_method;
+    JSClassID job_scope_class = 0;
+    bool job_scopes_enabled = false;
+    jmethodID capture_job_scope, enter_job_scope, leave_job_scope;
     jmethodID load_source_bytecode_method, store_bytecode_method, module_failed_method, module_url_method;
     bool module_cache = false;
     jmethodID boolean_value, integer_value, double_value, bigint_constructor;
@@ -212,9 +219,15 @@ std::string js_error(Runtime *rt, JSValueConst error) {
     return result;
 }
 
-std::string take_error(Runtime *rt) {
+struct ScriptError {
+    std::string message;
+    bool uncatchable = false;
+};
+
+ScriptError take_error(Runtime *rt) {
     JSValue error = JS_GetException(rt->context);
-    std::string result = js_error(rt, error);
+    bool uncatchable = JS_IsUncatchableError(error);
+    ScriptError result{js_error(rt, error), uncatchable};
     JS_FreeValue(rt->context, error);
     return result;
 }
@@ -303,6 +316,12 @@ JSValue java_error(Runtime *rt) {
     JNIEnv *env = rt->env;
     jthrowable error = env->ExceptionOccurred();
     env->ExceptionClear();
+    bool uncatchable = env->CallBooleanMethod(rt->owner, rt->uncatchable_method, error);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(error);
+        return JS_ThrowInternalError(rt->context, "Cannot inspect Java exception");
+    }
     jclass type = env->GetObjectClass(error);
     jmethodID method = env->GetMethodID(type, "toString", "()Ljava/lang/String;");
     auto text = static_cast<jstring>(env->CallObjectMethod(error, method));
@@ -318,10 +337,20 @@ JSValue java_error(Runtime *rt) {
         JS_FreeValue(rt->context, result);
         return JS_EXCEPTION;
     }
+    if (uncatchable) JS_SetUncatchableError(rt->context, result);
     return JS_Throw(rt->context, result);
 }
 
 void release_reference(Runtime *rt, jlong id);
+
+void release_callback(Runtime *rt, jlong id) {
+    auto found = rt->callbacks.find(id);
+    if (found == rt->callbacks.end()) return;
+    jlong origin = found->second.origin;
+    if (origin && --rt->callback_origins.at(origin) == 0) rt->callback_origins.erase(origin);
+    JS_FreeValue(rt->context, found->second.function);
+    rt->callbacks.erase(found);
+}
 
 struct Conversion {
     Runtime *rt;
@@ -336,13 +365,7 @@ struct Conversion {
     ~Conversion() {
         rt->conversion = previous;
         if (committed) return;
-        for (jlong id : callbacks) {
-            auto found = rt->callbacks.find(id);
-            if (found != rt->callbacks.end()) {
-                JS_FreeValue(rt->context, found->second.function);
-                rt->callbacks.erase(found);
-            }
-        }
+        for (jlong id : callbacks) release_callback(rt, id);
         for (jlong id : references) if (rt->references.count(id)) release_reference(rt, id);
     }
 };
@@ -433,11 +456,9 @@ jobject to_java(Runtime *rt, JSValueConst value, int depth) {
     if (JS_IsFunction(ctx, value)) {
         jlong id = rt->next_callback++;
         rt->callbacks.emplace(id, Callback{JS_DupValue(ctx, value), rt->active});
+        if (rt->active) ++rt->callback_origins[rt->active];
         jobject result = env->NewObject(rt->callback_class, rt->callback_constructor, rt->owner, id);
-        if (!result) {
-            JS_FreeValue(ctx, rt->callbacks.at(id).function);
-            rt->callbacks.erase(id);
-        }
+        if (!result) release_callback(rt, id);
         if (result && rt->conversion) rt->conversion->callbacks.push_back(id);
         return result;
     }
@@ -565,10 +586,15 @@ JSValue from_java(Runtime *rt, jobject value, int depth) {
     if (env->IsInstanceOf(value, rt->bytes_class)) {
         auto array = static_cast<jbyteArray>(value);
         jsize size = env->GetArrayLength(array);
-        jbyte *data = env->GetByteArrayElements(array, nullptr);
-        if (!data && size) return JS_EXCEPTION;
-        JSValue result = JS_NewArrayBufferCopy(ctx, reinterpret_cast<uint8_t *>(data), size);
-        if (data) env->ReleaseByteArrayElements(array, data, JNI_ABORT);
+        JSValue result = JS_NewArrayBufferCopy(ctx, nullptr, size);
+        if (JS_IsException(result)) return result;
+        size_t length;
+        uint8_t *data = JS_GetArrayBuffer(ctx, &length, result);
+        if (size) env->GetByteArrayRegion(array, 0, size, reinterpret_cast<jbyte *>(data));
+        if (env->ExceptionCheck()) {
+            JS_FreeValue(ctx, result);
+            return java_error(rt);
+        }
         return result;
     }
     if (env->IsInstanceOf(value, rt->direct_buffer_class)) {
@@ -602,7 +628,7 @@ JSValue from_java(Runtime *rt, jobject value, int depth) {
             jobject object = env->GetObjectArrayElement(array, i);
             JSValue item = from_java(rt, object, depth + 1);
             if (object) env->DeleteLocalRef(object);
-            if (JS_IsException(item) || JS_SetPropertyUint32(ctx, result, i, item) < 0) {
+            if (JS_IsException(item) || JS_DefinePropertyValueUint32(ctx, result, i, item, JS_PROP_C_W_E) < 0) {
                 JS_FreeValue(ctx, result);
                 return JS_EXCEPTION;
             }
@@ -616,43 +642,14 @@ JSValue from_java(Runtime *rt, jobject value, int depth) {
         env->DeleteLocalRef(text);
         return result;
     }
-    if (env->IsInstanceOf(value, rt->binary_class)) {
-        auto json = static_cast<jstring>(env->CallObjectMethod(value, rt->binary_json));
-        if (env->ExceptionCheck()) return java_error(rt);
-        auto property = static_cast<jstring>(env->CallObjectMethod(value, rt->binary_property));
-        if (env->ExceptionCheck()) { env->DeleteLocalRef(json); return java_error(rt); }
-        auto data = static_cast<jbyteArray>(env->CallObjectMethod(value, rt->binary_bytes));
-        if (env->ExceptionCheck()) {
-            env->DeleteLocalRef(json);
-            env->DeleteLocalRef(property);
-            return java_error(rt);
-        }
-        JSValue result = parse_json(rt, json);
-        if (!JS_IsException(result)) {
-            JSAtom atom = property_atom(rt, property);
-            JSValue buffer = from_java(rt, data, depth + 1);
-            if (atom == JS_ATOM_NULL || JS_IsException(buffer)) {
-                JS_FreeValue(ctx, buffer);
-                JS_FreeValue(ctx, result);
-                result = JS_EXCEPTION;
-            } else if (JS_SetProperty(ctx, result, atom, buffer) < 0) {
-                JS_FreeValue(ctx, result);
-                result = JS_EXCEPTION;
-            }
-            JS_FreeAtom(ctx, atom);
-        }
-        env->DeleteLocalRef(json);
-        env->DeleteLocalRef(property);
-        if (data) env->DeleteLocalRef(data);
-        return result;
-    }
+    bool binary_reply = env->IsInstanceOf(value, rt->binary_class);
     bool text_reply = env->IsInstanceOf(value, rt->text_class);
-    if (text_reply || env->IsInstanceOf(value, rt->byte_array_class)) {
-        auto json = static_cast<jstring>(env->CallObjectMethod(value, text_reply ? rt->text_json : rt->byte_array_json));
+    if (binary_reply || text_reply || env->IsInstanceOf(value, rt->byte_array_class)) {
+        auto json = static_cast<jstring>(env->CallObjectMethod(value, binary_reply ? rt->binary_json : text_reply ? rt->text_json : rt->byte_array_json));
         if (env->ExceptionCheck()) return java_error(rt);
-        auto property = static_cast<jstring>(env->CallObjectMethod(value, text_reply ? rt->text_property : rt->byte_array_property));
+        auto property = static_cast<jstring>(env->CallObjectMethod(value, binary_reply ? rt->binary_property : text_reply ? rt->text_property : rt->byte_array_property));
         if (env->ExceptionCheck()) { env->DeleteLocalRef(json); return java_error(rt); }
-        jobject payload = env->CallObjectMethod(value, text_reply ? rt->text_value : rt->byte_array_bytes);
+        jobject payload = env->CallObjectMethod(value, binary_reply ? rt->binary_bytes : text_reply ? rt->text_value : rt->byte_array_bytes);
         if (env->ExceptionCheck()) {
             env->DeleteLocalRef(json);
             env->DeleteLocalRef(property);
@@ -661,13 +658,14 @@ JSValue from_java(Runtime *rt, jobject value, int depth) {
         JSValue result = parse_json(rt, json);
         if (!JS_IsException(result) && (!JS_IsObject(result) || JS_IsArray(result))) {
             JS_FreeValue(ctx, result);
-            result = JS_ThrowTypeError(ctx, "%s metadata must be a JSON object", text_reply ? "Text" : "ByteArray");
+            result = JS_ThrowTypeError(ctx, "%s metadata must be a JSON object", binary_reply ? "Binary" : text_reply ? "Text" : "ByteArray");
         }
         if (!JS_IsException(result)) {
             JSAtom atom = property_atom(rt, property);
             JSValue data = JS_EXCEPTION;
             if (atom != JS_ATOM_NULL) {
-                data = text_reply ? from_string(rt, static_cast<jstring>(payload))
+                data = binary_reply ? from_java(rt, payload, depth + 1)
+                                  : text_reply ? from_string(rt, static_cast<jstring>(payload))
                                   : signed_byte_array(rt, static_cast<jbyteArray>(payload));
             }
             if (JS_IsException(data) || JS_DefinePropertyValue(ctx, result, atom, data, JS_PROP_C_W_E) < 0) {
@@ -708,11 +706,11 @@ JSValue from_java(Runtime *rt, jobject value, int depth) {
     return JS_ThrowTypeError(ctx, "Unsupported Java argument type");
 }
 
-void complete(Runtime *rt, jlong id, JSValueConst value, const std::string *error = nullptr, bool references = false, bool buffers = false) {
+void complete(Runtime *rt, jlong id, JSValueConst value, const ScriptError *error = nullptr, bool references = false, bool buffers = false) {
     JNIEnv *env = rt->env;
     Conversion conversion(rt);
     jobject result = nullptr;
-    std::string conversion_error;
+    ScriptError conversion_error;
     if (!error) {
         result = references ? to_reference(rt, value, buffers) : to_java(rt, value);
         if (env->ExceptionCheck()) {
@@ -726,10 +724,11 @@ void complete(Runtime *rt, jlong id, JSValueConst value, const std::string *erro
     }
     jstring message = nullptr;
     if (error) {
-        message = new_string(env, error->data(), error->size());
+        message = new_string(env, error->message.data(), error->message.size());
     }
     if (!env->ExceptionCheck()) {
-        jboolean accepted = env->CallBooleanMethod(rt->owner, rt->complete_method, id, result, message);
+        jboolean accepted = env->CallBooleanMethod(rt->owner, rt->complete_method, id, result, message,
+                                                  static_cast<jboolean>(error && error->uncatchable));
         if (!env->ExceptionCheck()) conversion.committed = accepted && !error;
     }
     if (result) env->DeleteLocalRef(result);
@@ -737,14 +736,15 @@ void complete(Runtime *rt, jlong id, JSValueConst value, const std::string *erro
 }
 
 void throw_script_error(Runtime *rt) {
-    std::string error = take_error(rt);
-    jstring message = new_string(rt->env, error.data(), error.size());
+    ScriptError error = take_error(rt);
+    jstring message = new_string(rt->env, error.message.data(), error.message.size());
     if (!message) return;
     jclass type = rt->env->FindClass("com/fongmi/quickjs/QuickJS$ScriptException");
     if (type) {
-        jmethodID constructor = rt->env->GetMethodID(type, "<init>", "(Ljava/lang/String;)V");
+        jmethodID constructor = rt->env->GetMethodID(type, "<init>", "(Ljava/lang/String;Z)V");
         if (constructor) {
-            auto exception = static_cast<jthrowable>(rt->env->NewObject(type, constructor, message));
+            auto exception = static_cast<jthrowable>(rt->env->NewObject(type, constructor, message,
+                                                                       static_cast<jboolean>(error.uncatchable)));
             if (exception) {
                 rt->env->Throw(exception);
                 rt->env->DeleteLocalRef(exception);
@@ -762,7 +762,7 @@ JSValue settled(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv,
     if (JS_ToInt64(ctx, &id, data[0])) return JS_EXCEPTION;
     JSValueConst value = argc ? argv[0] : JS_UNDEFINED;
     if (rejected) {
-        std::string error = js_error(rt, value);
+        ScriptError error{js_error(rt, value), JS_IsUncatchableError(value)};
         complete(rt, id, JS_UNDEFINED, &error);
     } else complete(rt, id, value);
     return JS_UNDEFINED;
@@ -771,7 +771,7 @@ JSValue settled(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv,
 void result(Runtime *rt, jlong id, JSValue value) {
     JSContext *ctx = rt->context;
     if (JS_IsException(value)) {
-        std::string error = take_error(rt);
+        ScriptError error = take_error(rt);
         complete(rt, id, JS_UNDEFINED, &error);
         return;
     }
@@ -788,12 +788,20 @@ void result(Runtime *rt, jlong id, JSValue value) {
         JS_FreeValue(ctx, functions[0]);
         JS_FreeValue(ctx, functions[1]);
         if (JS_IsException(chained)) {
-            std::string error = take_error(rt);
+            ScriptError error = take_error(rt);
             complete(rt, id, JS_UNDEFINED, &error);
         }
         JS_FreeValue(ctx, chained);
     } else complete(rt, id, value);
     JS_FreeValue(ctx, value);
+}
+
+void reference_result(Runtime *rt, jlong id, JSValue value, bool references = true, bool buffers = false) {
+    if (JS_IsException(value)) {
+        ScriptError error = take_error(rt);
+        complete(rt, id, JS_UNDEFINED, &error);
+    } else complete(rt, id, value, nullptr, references, buffers);
+    JS_FreeValue(rt->context, value);
 }
 
 int interrupted(JSContext *, void *opaque) {
@@ -807,23 +815,129 @@ int interrupted(JSContext *, void *opaque) {
 void retire_cancellations(Runtime *rt) {
     std::lock_guard<std::mutex> lock(rt->cancel_mutex);
     for (auto iterator = rt->canceled.begin(); iterator != rt->canceled.end();) {
-        bool retained = *iterator > rt->last_call;
+        bool retained = *iterator > rt->last_call || rt->callback_origins.count(*iterator)
+                        || rt->job_origins.count(*iterator);
         for (jlong call : rt->executing) retained |= call == *iterator;
-        for (const auto &callback : rt->callbacks) retained |= callback.second.origin == *iterator;
         if (retained) ++iterator;
         else iterator = rt->canceled.erase(iterator);
     }
+}
+
+struct JobScope {
+    jobject value;
+    jlong origin;
+    std::vector<jlong> owners;
+};
+
+void free_job_scope(JSRuntime *runtime, JSValueConst value) {
+    auto rt = static_cast<Runtime *>(JS_GetRuntimeOpaque(runtime));
+    auto scope = static_cast<JobScope *>(JS_GetOpaque(value, rt->job_scope_class));
+    if (!scope) return;
+    delete_global_ref(rt->env, scope->value);
+    for (jlong owner : scope->owners) {
+        auto found = rt->job_origins.find(owner);
+        if (found != rt->job_origins.end() && --found->second == 0) rt->job_origins.erase(found);
+    }
+    delete scope;
+}
+
+JSValue capture_job_scope(JSContext *ctx, void *opaque) {
+    auto rt = static_cast<Runtime *>(opaque);
+    jobject captured = rt->env->CallObjectMethod(rt->owner, rt->capture_job_scope);
+    if (rt->env->ExceptionCheck()) return java_error(rt);
+    JSValue value = JS_NewObjectProtoClass(ctx, JS_NULL, rt->job_scope_class);
+    if (JS_IsException(value)) {
+        rt->env->DeleteLocalRef(captured);
+        return value;
+    }
+    auto scope = new (std::nothrow) JobScope{nullptr, rt->active, {}};
+    if (!scope) {
+        rt->env->DeleteLocalRef(captured);
+        JS_FreeValue(ctx, value);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    scope->value = new_global_ref(rt->env, captured);
+    rt->env->DeleteLocalRef(captured);
+    if (!scope->value) {
+        delete scope;
+        JS_FreeValue(ctx, value);
+        return rt->env->ExceptionCheck() ? java_error(rt) : JS_ThrowOutOfMemory(ctx);
+    }
+    size_t retained = 0;
+    try {
+        scope->owners = rt->executing;
+        if (scope->origin && std::find(scope->owners.begin(), scope->owners.end(), scope->origin) == scope->owners.end())
+            scope->owners.push_back(scope->origin);
+        std::sort(scope->owners.begin(), scope->owners.end());
+        scope->owners.erase(std::unique(scope->owners.begin(), scope->owners.end()), scope->owners.end());
+        for (jlong owner : scope->owners) {
+            ++rt->job_origins[owner];
+            ++retained;
+        }
+    } catch (const std::bad_alloc &) {
+        for (size_t i = 0; i < retained; ++i) {
+            auto found = rt->job_origins.find(scope->owners[i]);
+            if (--found->second == 0) rt->job_origins.erase(found);
+        }
+        delete_global_ref(rt->env, scope->value);
+        delete scope;
+        JS_FreeValue(ctx, value);
+        return JS_ThrowOutOfMemory(ctx);
+    }
+    JS_SetOpaque(value, scope);
+    return value;
 }
 
 void drain(Runtime *rt, jlong id) {
     JSContext *ctx;
     while (!rt->stopping.load(std::memory_order_relaxed) && JS_IsJobPending(rt->runtime)) {
         if (rt->env->ExceptionCheck()) break;
-        if (JS_ExecutePendingJob(rt->runtime, &ctx) < 0) {
-            std::string error = take_error(rt);
-            complete(rt, id, JS_UNDEFINED, &error);
+        JSValue context = JS_GetPendingJobContextValue(rt->runtime);
+        auto scope = static_cast<JobScope *>(JS_GetOpaque(context, rt->job_scope_class));
+        bool scoped = scope || rt->job_scopes_enabled;
+        jlong previous = rt->active;
+        std::vector<jlong> previous_owners;
+        jobject restore = nullptr;
+        if (scoped) {
+            previous_owners.swap(rt->executing);
+            if (scope) rt->executing.swap(scope->owners);
+            rt->active = scope ? scope->origin : 0;
+            restore = rt->env->CallObjectMethod(rt->owner, rt->enter_job_scope, scope ? scope->value : nullptr);
+        }
+        int status = rt->env->ExceptionCheck() ? -1 : JS_ExecutePendingJob(rt->runtime, &ctx);
+        jlong origin = scope ? scope->origin : id;
+        if (restore) {
+            jthrowable failure = rt->env->ExceptionOccurred();
+            if (failure) rt->env->ExceptionClear();
+            rt->env->CallVoidMethod(rt->owner, rt->leave_job_scope, restore, failure);
+            if (failure) rt->env->DeleteLocalRef(failure);
+            rt->env->DeleteLocalRef(restore);
+        }
+        if (scoped) {
+            if (scope) rt->executing.swap(scope->owners);
+            rt->executing.swap(previous_owners);
+            rt->active = previous;
+        }
+        if (rt->env->ExceptionCheck()) {
+            JS_FreeValue(rt->context, context);
             break;
         }
+        if (status < 0) {
+            ScriptError error = take_error(rt);
+            // Completing a Java future may synchronously reenter this runtime.
+            const auto &owners = scope ? scope->owners : rt->executing;
+            size_t count = owners.size();
+            complete(rt, origin, JS_UNDEFINED, &error);
+            if (error.uncatchable) {
+                for (size_t i = 0; i < count; ++i) {
+                    jlong owner = owners[i];
+                    if (owner && owner != origin) complete(rt, owner, JS_UNDEFINED, &error);
+                }
+            }
+            JS_FreeValue(rt->context, context);
+            break;
+        }
+        JS_FreeValue(rt->context, context);
     }
 }
 
@@ -843,11 +957,20 @@ struct Entry {
     }
     ~Entry() {
         if (rt->depth == 1) {
-            if (!rt->stopping.load(std::memory_order_relaxed)) drain(rt, id);
+            if (!rt->stopping.load(std::memory_order_relaxed)) {
+                do {
+                    drain(rt, id);
+                    if (rt->env->ExceptionCheck()) break;
+                    JS_ClearKeptObjects(rt->runtime);
+                } while (!rt->stopping.load(std::memory_order_relaxed)
+                         && !rt->env->ExceptionCheck() && JS_IsJobPending(rt->runtime));
+            }
             if (rt->stopping.load(std::memory_order_relaxed)) {
+                JS_SetJobContextCapture(rt->runtime, nullptr, nullptr);
                 clear_rejections(rt);
                 do {
                     JS_DiscardPendingJobs(rt->runtime);
+                    JS_ClearKeptObjects(rt->runtime);
                     JS_RunGC(rt->runtime);
                 } while (JS_IsJobPending(rt->runtime));
             } else if (!rt->rejections.empty() && !JS_IsJobPending(rt->runtime) && !rt->env->ExceptionCheck()) notify_rejections(rt);
@@ -1055,7 +1178,7 @@ void fail_module(Runtime *rt) {
     JSValue error = JS_GetException(rt->context);
     JS_SetUncatchableError(rt->context, error);
     JS_Throw(rt->context, JS_DupValue(rt->context, error));
-    std::string message = take_error(rt);
+    ScriptError message = take_error(rt);
     JS_Throw(rt->context, error);
     rt->env->CallVoidMethod(rt->owner, rt->module_failed_method);
     if (rt->env->ExceptionCheck()) java_error(rt);
@@ -1103,11 +1226,57 @@ JSValue compile_module(Runtime *rt, jstring name, jstring source, const std::str
     return compiled;
 }
 
-JSModuleDef *load(JSContext *ctx, const char *name, void *opaque) {
+int check_import_attributes(JSContext *ctx, void *, JSValueConst attributes) {
+    if (JS_IsUndefined(attributes)) return 0;
+    JSPropertyEnum *properties;
+    uint32_t length;
+    if (JS_GetOwnPropertyNames(ctx, &properties, &length, attributes, JS_GPN_ENUM_ONLY | JS_GPN_STRING_MASK) < 0)
+        return -1;
+    int result = 0;
+    for (uint32_t i = 0; i < length; ++i) {
+        size_t size;
+        const char *key = JS_AtomToCStringLen(ctx, &size, properties[i].atom);
+        if (!key) {
+            result = -1;
+            break;
+        }
+        if (size != 4 || memcmp(key, "type", 4) != 0) {
+            JS_ThrowTypeError(ctx, "Unsupported import attribute: %s", key);
+            result = -1;
+        }
+        JS_FreeCString(ctx, key);
+        if (result < 0) break;
+    }
+    JS_FreePropertyEnum(ctx, properties, length);
+    return result;
+}
+
+int import_type(JSContext *ctx, JSValueConst attributes) {
+    if (JS_IsUndefined(attributes)) return 0;
+    JSValue value = JS_GetPropertyStr(ctx, attributes, "type");
+    if (JS_IsException(value)) return -1;
+    if (JS_IsUndefined(value)) return 0;
+    size_t length;
+    const char *type = JS_ToCStringLen(ctx, &length, value);
+    JS_FreeValue(ctx, value);
+    if (!type) return -1;
+    int result = length == 4 && memcmp(type, "json", 4) == 0 ? 1 : -1;
+    if (result < 0) JS_ThrowTypeError(ctx, "Unsupported module type: %s", type);
+    JS_FreeCString(ctx, type);
+    return result;
+}
+
+int initialize_default_module(JSContext *ctx, JSModuleDef *module) {
+    return JS_SetModuleExport(ctx, module, "default", JS_GetModulePrivateValue(ctx, module));
+}
+
+JSModuleDef *load(JSContext *ctx, const char *name, void *opaque, JSValueConst attributes) {
     auto rt = static_cast<Runtime *>(opaque);
     JNIEnv *env = rt->env;
+    int type = import_type(ctx, attributes);
+    if (type < 0) return nullptr;
     jstring module = new_string(env, name, strlen(name));
-    auto bytecode = env->ExceptionCheck() ? nullptr
+    auto bytecode = env->ExceptionCheck() || type != 0 ? nullptr
         : static_cast<jbyteArray>(env->CallObjectMethod(rt->owner, rt->load_bytecode_method, module));
     if (env->ExceptionCheck()) {
         env->DeleteLocalRef(module);
@@ -1142,6 +1311,28 @@ JSModuleDef *load(JSContext *ctx, const char *name, void *opaque) {
         return nullptr;
     }
     std::string source = utf8(env, string);
+    if (type == 1) {
+        env->DeleteLocalRef(string);
+        env->DeleteLocalRef(module);
+        if (env->ExceptionCheck()) {
+            java_error(rt);
+            return nullptr;
+        }
+        JSValue value = JS_ParseJSON(ctx, source.c_str(), source.size(), name);
+        if (JS_IsException(value)) return nullptr;
+        JSModuleDef *result = JS_NewCModule(ctx, name, initialize_default_module);
+        if (!result) {
+            JS_FreeValue(ctx, value);
+            return nullptr;
+        }
+        if (JS_AddModuleExport(ctx, result, "default") < 0) {
+            JS_FreeValue(ctx, value);
+            fail_module(rt);
+            return nullptr;
+        }
+        JS_SetModulePrivateValue(ctx, result, value);
+        return result;
+    }
     JSValue compiled = env->ExceptionCheck() ? java_error(rt) : compile_module(rt, module, string, name, source);
     env->DeleteLocalRef(string);
     env->DeleteLocalRef(module);
@@ -1169,6 +1360,7 @@ jmethodID method(Runtime *rt, jclass type, const char *name, const char *signatu
 }
 
 void destroy(Runtime *rt) {
+    if (rt->runtime) JS_SetJobContextCapture(rt->runtime, nullptr, nullptr);
     if (rt->context) {
         clear_rejections(rt);
         for (auto &entry : rt->callbacks) JS_FreeValue(rt->context, entry.second.function);
@@ -1201,6 +1393,15 @@ bool arguments(Runtime *rt, jobjectArray objects, std::vector<JSValue> &values) 
     return true;
 }
 
+JSValue call_function(Runtime *rt, JSValueConst function, JSValueConst receiver, jobjectArray objects) {
+    if (!JS_IsFunction(rt->context, function)) return JS_ThrowTypeError(rt->context, "Reference is not callable");
+    std::vector<JSValue> values;
+    JSValue result = arguments(rt, objects, values)
+        ? JS_Call(rt->context, function, receiver, static_cast<int>(values.size()), values.data()) : JS_EXCEPTION;
+    for (JSValue value : values) JS_FreeValue(rt->context, value);
+    return result;
+}
+
 std::string value_string(Runtime *rt, JSValueConst value) {
     size_t size;
     const char *text = JS_ToCStringLen(rt->context, &size, value);
@@ -1218,6 +1419,10 @@ JSValue reference_operation(Runtime *rt, const std::string &operation,
     if (operation == "receiver" && arity(0)) return JS_DupValue(ctx, rt->host_receiver);
     if (operation == "newObject" && arity(0)) return JS_NewObject(ctx);
     if (operation == "newArray" && arity(0)) return JS_NewArray(ctx);
+    if (operation == "newArray" && arity(1)) {
+        if (!JS_IsArray(args[0])) return JS_ThrowTypeError(ctx, "Array values must be an array");
+        return JS_DupValue(ctx, args[0]);
+    }
     if ((operation == "evaluate" || operation == "evaluateReference" || operation == "compile") && arity(3)) {
         std::string source = value_string(rt, args[0]);
         if (JS_HasException(ctx)) return JS_EXCEPTION;
@@ -1292,28 +1497,6 @@ JSValue reference_operation(Runtime *rt, const std::string &operation,
         JS_FreeAtom(ctx, atom);
         return present < 0 ? JS_EXCEPTION : JS_NewBool(ctx, present != 0);
     }
-    if (operation == "call" && arity(3)) {
-        if (!JS_IsFunction(ctx, args[0])) return JS_ThrowTypeError(ctx, "Reference is not callable");
-        if (!JS_IsArray(args[2])) return JS_ThrowTypeError(ctx, "Call arguments must be an array");
-        JSValue length_value = JS_GetPropertyStr(ctx, args[2], "length");
-        uint32_t length;
-        int error = JS_ToUint32(ctx, &length, length_value);
-        JS_FreeValue(ctx, length_value);
-        if (error) return JS_EXCEPTION;
-        if (length > static_cast<uint32_t>(std::numeric_limits<int>::max()))
-            return JS_ThrowRangeError(ctx, "Too many call arguments");
-        std::vector<JSValue> values;
-        JSValue result = JS_UNDEFINED;
-        for (uint32_t i = 0; i < length; ++i) {
-            JSValue value = JS_GetPropertyUint32(ctx, args[2], i);
-            if (JS_IsException(value)) { result = JS_EXCEPTION; break; }
-            values.push_back(value);
-        }
-        if (!JS_IsException(result)) result = JS_Call(ctx, args[0], JS_IsNull(args[1]) ? JS_UNDEFINED : args[1],
-                                                    static_cast<int>(values.size()), values.data());
-        for (JSValue value : values) JS_FreeValue(ctx, value);
-        return result;
-    }
     if (operation == "stringify" && arity(1)) return JS_JSONStringify(ctx, args[0], JS_UNDEFINED, JS_UNDEFINED);
     if (operation == "parse" && arity(1)) {
         std::string json = value_string(rt, args[0]);
@@ -1328,7 +1511,7 @@ JSValue reference_operation(Runtime *rt, const std::string &operation,
         JSValue array = JS_NewArray(ctx);
         for (uint32_t i = 0; !JS_IsException(array) && i < count; ++i) {
             JSValue name = JS_AtomToString(ctx, properties[i].atom);
-            if (JS_IsException(name) || JS_SetPropertyUint32(ctx, array, i, name) < 0) {
+            if (JS_IsException(name) || JS_DefinePropertyValueUint32(ctx, array, i, name, JS_PROP_C_W_E) < 0) {
                 JS_FreeValue(ctx, array);
                 array = JS_EXCEPTION;
             }
@@ -1372,6 +1555,7 @@ JSValue reference_operation(Runtime *rt, const std::string &operation,
         }
         RESOURCE_FIELD("jniGlobalRefs", global_references.load(std::memory_order_relaxed))
         RESOURCE_FIELD("callbacks", rt->callbacks.size())
+        RESOURCE_FIELD("callbackOrigins", rt->callback_origins.size())
         RESOURCE_FIELD("references", rt->references.size())
         RESOURCE_FIELD("bufferLeases", rt->buffer_leases.size())
         RESOURCE_FIELD("rejections", rt->rejections.size())
@@ -1403,16 +1587,25 @@ JSValue reference_operation(Runtime *rt, const std::string &operation,
     return JS_ThrowTypeError(ctx, "Unknown reference operation or invalid argument count: %s", operation.c_str());
 }
 
-void bind_function(Runtime *rt, jstring name, jint id, JSCFunctionData *callback, int magic) {
+JSValue invoke_method(Runtime *rt, JSValueConst object, jstring method, jobjectArray args) {
+    JSContext *ctx = rt->context;
+    JSAtom atom = property_atom(rt, method);
+    JSValue function = atom == JS_ATOM_NULL || JS_IsException(object) ? JS_EXCEPTION : JS_GetProperty(ctx, object, atom);
+    JS_FreeAtom(ctx, atom);
+    JSValue value = JS_IsException(function) ? JS_EXCEPTION
+        : JS_IsUndefined(function) ? JS_UNDEFINED : call_function(rt, function, object, args);
+    JS_FreeValue(ctx, function);
+    return value;
+}
+
+void bind_function(Runtime *rt, JSValueConst object, jstring name, jint id, JSCFunctionData *callback, int magic) {
     JSAtom atom = property_atom(rt, name);
     JSValue data = JS_NewInt32(rt->context, id);
     JSValue function = atom == JS_ATOM_NULL ? JS_EXCEPTION
         : JS_NewCFunctionData(rt->context, callback, 0, magic, 1, &data);
-    JSValue global = JS_GetGlobalObject(rt->context);
     if (JS_IsException(function)) JS_FreeValue(rt->context, function);
-    else JS_SetProperty(rt->context, global, atom, function);
+    else JS_SetProperty(rt->context, object, atom, function);
     JS_FreeAtom(rt->context, atom);
-    JS_FreeValue(rt->context, global);
     JS_FreeValue(rt->context, data);
     if (!rt->env->ExceptionCheck() && JS_HasException(rt->context)) throw_script_error(rt);
 }
@@ -1426,7 +1619,11 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_fongmi_quickjs_QuickJS_create(JNIEnv
     jclass type = env->GetObjectClass(owner);
     rt->dispatch_method = method(rt, type, "dispatch", "(I[Ljava/lang/Object;)Ljava/lang/Object;");
     rt->dispatch_async_method = method(rt, type, "dispatchAsync", "(I[Ljava/lang/Object;Lcom/fongmi/quickjs/QuickJS$Callback;Lcom/fongmi/quickjs/QuickJS$Callback;)V");
-    rt->complete_method = method(rt, type, "complete", "(JLjava/lang/Object;Ljava/lang/String;)Z");
+    rt->complete_method = method(rt, type, "complete", "(JLjava/lang/Object;Ljava/lang/String;Z)Z");
+    rt->uncatchable_method = method(rt, type, "isUncatchable", "(Ljava/lang/Throwable;)Z");
+    rt->capture_job_scope = method(rt, type, "captureJobScope", "()Lcom/fongmi/quickjs/QuickJS$AsyncScope;");
+    rt->enter_job_scope = method(rt, type, "enterJobScope", "(Lcom/fongmi/quickjs/QuickJS$AsyncScope;)Ljava/lang/Runnable;");
+    rt->leave_job_scope = method(rt, type, "leaveJobScope", "(Ljava/lang/Runnable;Ljava/lang/Throwable;)V");
     rt->rejection_method = method(rt, type, "unhandledRejection", "(Ljava/lang/String;)V");
     rt->normalize_method = method(rt, type, "normalize", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
     rt->load_method = method(rt, type, "load", "(Ljava/lang/String;)Ljava/lang/String;");
@@ -1495,8 +1692,19 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_fongmi_quickjs_QuickJS_create(JNIEnv
         return 0;
     }
     JS_SetContextOpaque(rt->context, rt);
+    JS_SetRuntimeOpaque(rt->runtime, rt);
+    JS_NewClassID(rt->runtime, &rt->job_scope_class);
+    JSClassDef job_scope_definition{};
+    job_scope_definition.class_name = "HostJobScope";
+    job_scope_definition.finalizer = free_job_scope;
+    if (JS_NewClass(rt->runtime, rt->job_scope_class, &job_scope_definition) < 0) {
+        JS_ThrowOutOfMemory(rt->context);
+        throw_script_error(rt);
+        destroy(rt);
+        return 0;
+    }
     JS_SetInterruptHandler(rt->runtime, interrupted, rt);
-    JS_SetModuleLoaderFunc(rt->runtime, normalize, load, rt);
+    JS_SetModuleLoaderFunc2(rt->runtime, normalize, load, check_import_attributes, rt);
     JSValue global = JS_GetGlobalObject(rt->context);
     JSValue promise = JS_GetPropertyStr(rt->context, global, "Promise");
     JSValue prototype = JS_GetPropertyStr(rt->context, promise, "prototype");
@@ -1528,6 +1736,14 @@ extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_rejections(
     clear_rejections(rt);
 }
 
+extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_jobScopes(
+    JNIEnv *env, jobject, jlong handle, jboolean enabled) {
+    Runtime *rt = get(handle);
+    rt->env = env;
+    rt->job_scopes_enabled = enabled;
+    JS_SetJobContextCapture(rt->runtime, enabled ? capture_job_scope : nullptr, rt);
+}
+
 extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_reference(
     JNIEnv *env, jobject, jlong handle, jlong call, jstring operation, jobjectArray objects) {
     Runtime *rt = get(handle);
@@ -1537,11 +1753,20 @@ extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_reference(
     JSValue value = env->ExceptionCheck() ? java_error(rt)
         : arguments(rt, objects, values) ? reference_operation(rt, name, values, objects) : JS_EXCEPTION;
     for (JSValue argument : values) JS_FreeValue(rt->context, argument);
-    if (JS_IsException(value)) {
-        std::string error = take_error(rt);
-        complete(rt, call, JS_UNDEFINED, &error);
-    } else complete(rt, call, value, nullptr, name != "keys" && name != "memory" && name != "resources", name == "evaluateReference");
-    JS_FreeValue(rt->context, value);
+    reference_result(rt, call, value, name != "keys" && name != "memory" && name != "resources", name == "evaluateReference");
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_callFunction(
+    JNIEnv *env, jobject, jlong handle, jlong call, jobject reference, jobject receiver, jobjectArray objects) {
+    Runtime *rt = get(handle);
+    Entry entry(rt, env, call);
+    JSValue function = from_java(rt, reference);
+    JSValue target = JS_IsException(function) ? JS_EXCEPTION : receiver ? from_java(rt, receiver) : JS_UNDEFINED;
+    JSValue value = env->ExceptionCheck() ? java_error(rt)
+        : JS_IsException(function) || JS_IsException(target) ? JS_EXCEPTION : call_function(rt, function, target, objects);
+    JS_FreeValue(rt->context, function);
+    JS_FreeValue(rt->context, target);
+    reference_result(rt, call, value);
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_com_fongmi_quickjs_QuickJS_acquireBuffer(
@@ -1660,25 +1885,23 @@ extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_invoke(
     Entry entry(rt, env, call);
     JSContext *ctx = rt->context;
     JSValue global = JS_GetGlobalObject(ctx);
-    JSAtom object_atom = property_atom(rt, object_name);
-    JSAtom function_atom = property_atom(rt, method);
-    JSValue object = object_atom == JS_ATOM_NULL || function_atom == JS_ATOM_NULL ? JS_EXCEPTION
-                    : env->GetStringLength(object_name) == 0 ? JS_DupValue(ctx, global)
-                    : JS_GetProperty(ctx, global, object_atom);
+    JSAtom atom = property_atom(rt, object_name);
+    JSValue object = atom == JS_ATOM_NULL ? JS_EXCEPTION
+        : env->GetStringLength(object_name) == 0 ? JS_DupValue(ctx, global) : JS_GetProperty(ctx, global, atom);
+    JS_FreeAtom(ctx, atom);
     JS_FreeValue(ctx, global);
-    JSValue function = JS_IsException(object) ? JS_EXCEPTION : JS_GetProperty(ctx, object, function_atom);
-    JS_FreeAtom(ctx, object_atom);
-    JS_FreeAtom(ctx, function_atom);
-    std::vector<JSValue> values;
-    JSValue value;
-    if (JS_IsException(function)) value = JS_EXCEPTION;
-    else if (JS_IsUndefined(function)) value = JS_UNDEFINED;
-    else if (!JS_IsFunction(ctx, function)) value = JS_ThrowTypeError(ctx, "Property is not callable");
-    else if (!arguments(rt, objects, values)) value = JS_EXCEPTION;
-    else value = JS_Call(ctx, function, object, static_cast<int>(values.size()), values.data());
-    for (JSValue argument : values) JS_FreeValue(ctx, argument);
-    JS_FreeValue(ctx, function);
+    JSValue value = invoke_method(rt, object, method, objects);
     JS_FreeValue(ctx, object);
+    result(rt, call, value);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_invokeObject(
+    JNIEnv *env, jobject, jlong handle, jlong call, jobject target, jstring method, jobjectArray objects) {
+    Runtime *rt = get(handle);
+    Entry entry(rt, env, call);
+    JSValue object = from_java(rt, target);
+    JSValue value = invoke_method(rt, object, method, objects);
+    JS_FreeValue(rt->context, object);
     result(rt, call, value);
 }
 
@@ -1692,11 +1915,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_callback(
         return;
     }
     JSValue function = JS_DupValue(rt->context, found->second.function);
-    std::vector<JSValue> values;
-    JSValue value = arguments(rt, objects, values)
-                    ? JS_Call(rt->context, function, JS_UNDEFINED, static_cast<int>(values.size()), values.data())
-                    : JS_EXCEPTION;
-    for (JSValue argument : values) JS_FreeValue(rt->context, argument);
+    JSValue value = call_function(rt, function, JS_UNDEFINED, objects);
     JS_FreeValue(rt->context, function);
     result(rt, call, value);
 }
@@ -1705,14 +1924,49 @@ extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_bind(
     JNIEnv *env, jobject, jlong handle, jstring name, jint id, jboolean references) {
     Runtime *rt = get(handle);
     Entry entry(rt, env, 0);
-    bind_function(rt, name, id, host_call, references);
+    JSValue object = JS_GetGlobalObject(rt->context);
+    bind_function(rt, object, name, id, host_call, references);
+    JS_FreeValue(rt->context, object);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_bindAsync(
     JNIEnv *env, jobject, jlong handle, jstring name, jint id) {
     Runtime *rt = get(handle);
     Entry entry(rt, env, 0);
-    bind_function(rt, name, id, async_host_call, 0);
+    JSValue object = JS_GetGlobalObject(rt->context);
+    bind_function(rt, object, name, id, async_host_call, 0);
+    JS_FreeValue(rt->context, object);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_bindObject(
+    JNIEnv *env, jobject, jlong handle, jobject target, jstring name, jint id, jboolean async, jboolean references) {
+    Runtime *rt = get(handle);
+    Entry entry(rt, env, 0);
+    JSValue object = from_java(rt, target);
+    if (!JS_IsException(object) && !JS_IsObject(object)) JS_ThrowTypeError(rt->context, "Binding target must be an object");
+    if (!env->ExceptionCheck() && !JS_HasException(rt->context)) bind_function(rt, object, name, id, async ? async_host_call : host_call, async ? 0 : references);
+    JS_FreeValue(rt->context, object);
+    if (!env->ExceptionCheck() && JS_HasException(rt->context)) throw_script_error(rt);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_registerModule(
+    JNIEnv *env, jobject, jlong handle, jstring name, jobject exports) {
+    Runtime *rt = get(handle);
+    Entry entry(rt, env, 0);
+    JSContext *ctx = rt->context;
+    std::string module_name = utf8(env, name);
+    if (env->ExceptionCheck()) return;
+    if (module_name.empty() || module_name.find('\0') != std::string::npos) {
+        JS_ThrowTypeError(ctx, "Module name must be nonempty and cannot contain NUL");
+        throw_script_error(rt);
+        return;
+    }
+    JSValue object = from_java(rt, exports);
+    if (!JS_IsException(object) && !JS_IsObject(object)) JS_ThrowTypeError(ctx, "Module exports must be an object");
+    JSModuleDef *module = env->ExceptionCheck() || JS_HasException(ctx) ? nullptr : JS_NewCModule(ctx, module_name.c_str(), initialize_default_module);
+    if (module && JS_AddModuleExport(ctx, module, "default") == 0) JS_SetModulePrivateValue(ctx, module, JS_DupValue(ctx, object));
+    JS_FreeValue(ctx, object);
+    if (!env->ExceptionCheck() && JS_HasException(ctx)) throw_script_error(rt);
 }
 
 extern "C" JNIEXPORT jlongArray JNICALL Java_com_fongmi_quickjs_QuickJS_scope(
@@ -1770,11 +2024,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_release(
     JNIEnv *env, jobject, jlong handle, jlong id) {
     Runtime *rt = get(handle);
     rt->env = env;
-    auto found = rt->callbacks.find(id);
-    if (found != rt->callbacks.end()) {
-        JS_FreeValue(rt->context, found->second.function);
-        rt->callbacks.erase(found);
-    }
+    release_callback(rt, id);
     retire_cancellations(rt);
 }
 
