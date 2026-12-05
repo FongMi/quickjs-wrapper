@@ -20,7 +20,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  resolve-quickjs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - name: Resolve QuickJS fongmi branch
+        id: resolve
+        shell: bash
+        run: |
+          revision=$(git ls-remote --exit-code https://github.com/FongMi/quickjs.git refs/heads/fongmi)
+          commit=${revision%%$'\t'*}
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "QuickJS commit: $commit"
+
   android:
+    needs: resolve-quickjs
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -32,6 +49,13 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Check out resolved QuickJS commit
+        shell: bash
+        env:
+          QUICKJS_COMMIT: ${{ needs.resolve-quickjs.outputs.commit }}
+        run: |
+          git -C vendor/quickjs fetch --no-tags --depth=1 origin "$QUICKJS_COMMIT"
+          git -C vendor/quickjs checkout --detach "$QUICKJS_COMMIT"
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
         with:
           distribution: temurin
@@ -85,6 +109,7 @@ jobs:
           retention-days: 3
 
   host:
+    needs: resolve-quickjs
     runs-on: windows-2025
     timeout-minutes: 20
     strategy:
@@ -96,6 +121,13 @@ jobs:
         with:
           submodules: true
           persist-credentials: false
+      - name: Check out resolved QuickJS commit
+        shell: bash
+        env:
+          QUICKJS_COMMIT: ${{ needs.resolve-quickjs.outputs.commit }}
+        run: |
+          git -C vendor/quickjs fetch --no-tags --depth=1 origin "$QUICKJS_COMMIT"
+          git -C vendor/quickjs checkout --detach "$QUICKJS_COMMIT"
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
         with:
           distribution: temurin
