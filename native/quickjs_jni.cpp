@@ -67,6 +67,7 @@ struct Runtime {
     JSContext *context = nullptr;
     JSValue promise_then = JS_UNDEFINED;
     JSValue error_stack_getter = JS_UNDEFINED;
+    JSValue eval_error_constructor = JS_UNDEFINED;
     JSValue host_receiver = JS_UNDEFINED;
     std::unordered_map<jlong, Callback> callbacks;
     std::unordered_map<jlong, size_t> callback_origins;
@@ -818,6 +819,17 @@ void reference_result(Runtime *rt, jlong id, JSValue value, bool references = tr
     JS_FreeValue(rt->context, value);
 }
 
+int reject_string_compilation(JSContext *ctx, const JSCompileInfo *, void *opaque) {
+    auto rt = static_cast<Runtime *>(opaque);
+    if (ctx != rt->context) return 0;
+    JSValue message = JS_NewString(ctx, "string compilation is disabled");
+    if (JS_IsException(message)) return -1;
+    JSValue error = JS_CallConstructor(ctx, rt->eval_error_constructor, 1, &message);
+    JS_FreeValue(ctx, message);
+    if (!JS_IsException(error)) JS_Throw(ctx, error);
+    return -1;
+}
+
 int interrupted(JSContext *, void *opaque) {
     auto rt = static_cast<Runtime *>(opaque);
     if (rt->stopping.load(std::memory_order_relaxed)) return 1;
@@ -1374,13 +1386,17 @@ jmethodID method(Runtime *rt, jclass type, const char *name, const char *signatu
 }
 
 void destroy(Runtime *rt) {
-    if (rt->runtime) JS_SetJobContextCapture(rt->runtime, nullptr, nullptr);
+    if (rt->runtime) {
+        JS_SetJobContextCapture(rt->runtime, nullptr, nullptr);
+        JS_SetDynamicCodeHooks(rt->runtime, nullptr, nullptr);
+    }
     if (rt->context) {
         clear_rejections(rt);
         for (auto &entry : rt->callbacks) JS_FreeValue(rt->context, entry.second.function);
         for (auto &entry : rt->references) JS_FreeValue(rt->context, entry.second.value);
         JS_FreeValue(rt->context, rt->promise_then);
         JS_FreeValue(rt->context, rt->error_stack_getter);
+        JS_FreeValue(rt->context, rt->eval_error_constructor);
         JS_FreeContext(rt->context);
     }
     if (rt->runtime) JS_FreeRuntime(rt->runtime);
@@ -1637,6 +1653,10 @@ void bind_function(Runtime *rt, JSValueConst object, jstring name, jint id, JSCF
 
 } // namespace
 
+extern "C" JNIEXPORT jint JNICALL Java_com_fongmi_quickjs_QuickJS_bytecodeVersion(JNIEnv *, jclass) {
+    return QUICKJS_BYTECODE_VERSION;
+}
+
 extern "C" JNIEXPORT jlong JNICALL Java_com_fongmi_quickjs_QuickJS_create(JNIEnv *env, jobject owner) {
     auto rt = new Runtime{};
     rt->env = env;
@@ -1743,6 +1763,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_com_fongmi_quickjs_QuickJS_create(JNIEnv
     JS_SetInterruptHandler(rt->runtime, interrupted, rt);
     JS_SetModuleLoaderFunc2(rt->runtime, normalize, load, check_import_attributes, rt);
     JSValue global = JS_GetGlobalObject(rt->context);
+    rt->eval_error_constructor = JS_GetPropertyStr(rt->context, global, "EvalError");
     JSValue promise = JS_GetPropertyStr(rt->context, global, "Promise");
     JSValue prototype = JS_GetPropertyStr(rt->context, promise, "prototype");
     rt->promise_then = JS_GetPropertyStr(rt->context, prototype, "then");
@@ -1907,9 +1928,10 @@ extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_moduleCache(
 
 extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_codeGeneration(
     JNIEnv *env, jobject, jlong handle, jboolean allowed) {
+    static const JSDynamicCodeHooks hooks{nullptr, reject_string_compilation};
     Runtime *rt = get(handle);
     rt->env = env;
-    JS_SetCanCompileStrings(rt->context, allowed);
+    JS_SetDynamicCodeHooks(rt->runtime, allowed ? nullptr : &hooks, rt);
 }
 
 extern "C" JNIEXPORT void JNICALL Java_com_fongmi_quickjs_QuickJS_evaluate(

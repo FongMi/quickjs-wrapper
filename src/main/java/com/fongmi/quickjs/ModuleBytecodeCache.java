@@ -50,7 +50,8 @@ public final class ModuleBytecodeCache {
   }
 
   public byte[] load(String name, String source) {
-    byte[] expected = key(name, source);
+    int version = QuickJS.bytecodeVersion();
+    byte[] expected = key(name, source, version);
     File file = entry(expected);
     long observed;
     IOException failure;
@@ -59,7 +60,7 @@ public final class ModuleBytecodeCache {
       observed = revision;
       if (!file.isFile()) return null;
       try {
-        return readEntry(file, expected);
+        return readEntry(file, expected, version);
       } catch (IOException error) {
         failure = error;
       }
@@ -71,10 +72,10 @@ public final class ModuleBytecodeCache {
     return null;
   }
 
-  private byte[] readEntry(File file, byte[] expected) throws IOException {
+  private byte[] readEntry(File file, byte[] expected, int version) throws IOException {
     try (DataInputStream input = new DataInputStream(new FileInputStream(file))) {
       int size = readEntryHeader(input, file, expected);
-      return readBytecode(input, size);
+      return readBytecode(input, size, version);
     }
   }
 
@@ -91,12 +92,14 @@ public final class ModuleBytecodeCache {
     return size;
   }
 
-  private byte[] readBytecode(DataInputStream input, int size) throws IOException {
+  private byte[] readBytecode(DataInputStream input, int size, int version) throws IOException {
     byte[] digest = new byte[32];
     input.readFully(digest);
     byte[] bytes = new byte[size];
     input.readFully(bytes);
-    if (!MessageDigest.isEqual(digest, hash(bytes)) || !header(bytes))
+    if (!MessageDigest.isEqual(digest, hash(bytes))
+        || !header(bytes)
+        || (bytes[HEADER.length] & 0xff) != version)
       throw new IOException("Invalid bytecode cache digest or engine header");
     return bytes;
   }
@@ -124,7 +127,7 @@ public final class ModuleBytecodeCache {
   public void store(String name, String source, byte[] bytes) {
     if (bytes.length > MAX_ENTRY) return;
     if (!header(bytes)) throw new IllegalArgumentException("Incompatible bytecode engine header");
-    byte[] key = key(name, source);
+    byte[] key = key(name, source, bytes[HEADER.length] & 0xff);
     File target = entry(key);
     File temporary = null;
     IOException failure = null;
@@ -218,9 +221,9 @@ public final class ModuleBytecodeCache {
     return new File(directory, hex(key) + ".qbc");
   }
 
-  private byte[] key(String name, String source) {
+  private byte[] key(String name, String source, int version) {
     byte[] sourceHash = hashText(source);
-    return hashText(identity + '\0' + name + '\0' + hex(sourceHash));
+    return hashText(identity + '\0' + version + '\0' + name + '\0' + hex(sourceHash));
   }
 
   private void trim() throws IOException {

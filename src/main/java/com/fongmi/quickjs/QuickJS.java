@@ -1707,6 +1707,8 @@ public final class QuickJS implements AutoCloseable {
 
   static native void writeConsole(int priority, byte[] message);
 
+  static native int bytecodeVersion();
+
   private native long create();
 
   private native long acquireBuffer(long handle, Reference value);

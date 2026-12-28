@@ -26,6 +26,17 @@ set(QUICKJS_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/quickjs")
 if(NOT EXISTS "${QUICKJS_SOURCE}/quickjs.c")
     message(FATAL_ERROR "Initialize the engine with: git submodule update --init vendor/quickjs")
 endif()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${QUICKJS_SOURCE}/quickjs.c")
+file(STRINGS "${QUICKJS_SOURCE}/quickjs.c" QUICKJS_BYTECODE_DEFINE
+    REGEX "^#define BC_VERSION [0-9]+$")
+list(LENGTH QUICKJS_BYTECODE_DEFINE QUICKJS_BYTECODE_DEFINE_COUNT)
+if(NOT QUICKJS_BYTECODE_DEFINE_COUNT EQUAL 1)
+    message(FATAL_ERROR "Expected one QuickJS-NG bytecode version in quickjs.c")
+endif()
+string(REGEX REPLACE "^#define BC_VERSION " "" QUICKJS_BYTECODE_VERSION "${QUICKJS_BYTECODE_DEFINE}")
+if(QUICKJS_BYTECODE_VERSION GREATER 255)
+    message(FATAL_ERROR "QuickJS-NG bytecode version does not fit in its format byte")
+endif()
 add_library(quickjs-core STATIC
     "${QUICKJS_SOURCE}/dtoa.c"
     "${QUICKJS_SOURCE}/libregexp.c"
@@ -55,6 +66,7 @@ else()
 endif()
 
 add_library(quickjs-wrapper SHARED native/quickjs_jni.cpp native/console.cpp native/shared_memory.cpp native/virtual_memory.cpp)
+target_compile_definitions(quickjs-wrapper PRIVATE QUICKJS_BYTECODE_VERSION=${QUICKJS_BYTECODE_VERSION})
 set_target_properties(quickjs-wrapper PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
